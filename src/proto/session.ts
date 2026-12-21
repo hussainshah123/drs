@@ -19,6 +19,17 @@ export const Button = {
   FORWARD: 5,
 } as const;
 
+/** Mirrors drs.session.v1.AudioModeKind. */
+export const AudioModeKind = {
+  UNSPECIFIED: 0,
+  SILENT: 1,
+  SPEAKERS: 2,
+  HOST_MIC: 3,
+  ALL_MICS: 4,
+} as const;
+export type AudioModeKindValue =
+  (typeof AudioModeKind)[keyof typeof AudioModeKind];
+
 export type SessionMsg = {[k: string]: any};
 
 /** encode serialises a SessionMessage object to bytes for a data channel. */
@@ -54,6 +65,10 @@ export function bodyKey(msg: SessionMsg): string | null {
     'permissions',
     'input',
     'control',
+    'audio_mode',
+    'camera_list',
+    'camera_control',
+    'camera_frame',
   ];
   for (const k of keys) {
     if (msg[k] !== undefined && msg[k] !== null) {

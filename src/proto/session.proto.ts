@@ -30,6 +30,18 @@ message SessionMessage {
 
     InputEvent input = 30;
     Control control = 31;
+
+    // Audio (feature "audio", capability bit 10). Both directions: the viewer
+    // sends the mode it wants, the agent replies with the mode now in effect.
+    // The audio itself is Opus on the offer's audio transceiver.
+    AudioMode audio_mode = 70;
+
+    // Host camera (feature "camera", capability bit 19). The camera video is
+    // a dedicated track on the offer's second recvonly video m-line; these
+    // messages only open/close it and report the device list.
+    CameraList camera_list = 102;        // agent → viewer
+    CameraControl camera_control = 103;  // viewer → agent
+    CameraFrame camera_frame = 104;      // agent → viewer (legacy JPEG path)
   }
 }
 
@@ -41,6 +53,12 @@ message AgentHello {
   bytes signature = 5;
   string agent_version = 6;
   int64 permissions = 7;
+  // The optional in-session features this agent implements, e.g. "audio",
+  // "camera". The viewer enables each feature's controls only when it is listed
+  // here (web viewer main.ts: features.has("camera")/("audio")). Without this,
+  // the camera/audio toggles stay disabled and no CameraControl/AudioMode is
+  // ever sent.
+  repeated string features = 8;
 }
 
 message Display {
@@ -155,6 +173,57 @@ message Control {
     bool blank_screen = 7;
     // Block physical touch/keyboard/mouse input; remote control stays active.
     bool lock_local_input = 8;
+    // Wake the device's screen and dismiss a non-secure keyguard, so the
+    // operator can see and control again after lock_workstation. A secure
+    // (PIN/pattern) lock screen cannot be bypassed and only wakes.
+    bool wake_screen = 9;
   }
+}
+
+// Sound (feature "audio"). The viewer sends the mode it wants; the agent answers
+// with the mode now in effect for that viewer (SILENT when it refused or lost
+// the audio permission), and again whenever it changes. The audio itself is
+// Opus on the offer's audio transceiver.
+message AudioMode {
+  AudioModeKind mode = 1;
+}
+
+enum AudioModeKind {
+  AUDIO_MODE_KIND_UNSPECIFIED = 0;
+  AUDIO_MODE_KIND_SILENT = 1;    // no audio either way
+  AUDIO_MODE_KIND_SPEAKERS = 2;  // the device's sound → this viewer
+  AUDIO_MODE_KIND_HOST_MIC = 3;  // ... and this viewer's microphone → the device's speakers
+  AUDIO_MODE_KIND_ALL_MICS = 4;  // ... and the device's microphone → this viewer
+}
+
+// ---- Host camera (feature "camera") -----------------------------------------
+
+message CameraDevice {
+  string id = 1;
+  string name = 2;
+}
+
+// agent → viewer: available host cameras, which one is streaming (empty when
+// closed), and any error starting the requested camera.
+message CameraList {
+  repeated CameraDevice cameras = 1;
+  string active_id = 2;
+  string error = 3;
+}
+
+// viewer → agent: open or close a host camera. When device_id is empty on open,
+// the agent picks the first available camera.
+message CameraControl {
+  bool open = 1;
+  string device_id = 2;
+}
+
+// agent → viewer: one JPEG-encoded frame from the active host camera (legacy
+// fallback; the current transport is the dedicated H.264/VP8 camera track).
+message CameraFrame {
+  bytes jpeg = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  int64 timestamp_ms = 4;
 }
 `;

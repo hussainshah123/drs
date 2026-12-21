@@ -7,6 +7,7 @@ import android.hardware.input.InputManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
@@ -213,6 +214,40 @@ class RemoteControlModule(private val reactCtx: ReactApplicationContext) :
     @ReactMethod
     fun globalAction(action: String, promise: Promise) {
         promise.resolve(service()?.globalAction(action) ?: false)
+    }
+
+    /**
+     * Wakes the device's screen and asks the system to dismiss a NON-secure
+     * keyguard, so the operator can see and control again after a remote lock.
+     * A secure (PIN/pattern/biometric) lock only wakes — it cannot be bypassed.
+     */
+    @ReactMethod
+    fun wakeScreen(promise: Promise) {
+        try {
+            val pm = reactCtx.getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isInteractive) {
+                @Suppress("DEPRECATION")
+                val wl = pm.newWakeLock(
+                    PowerManager.FULL_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "drs:wake",
+                )
+                // Timed acquire: turns the screen on, then releases itself.
+                wl.acquire(3000)
+            }
+            val intent = Intent(reactCtx, WakeActivity::class.java)
+            intent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_NO_HISTORY or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
+            )
+            reactCtx.startActivity(intent)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.w("DrsRemoteControl", "wakeScreen failed", e)
+            promise.resolve(false)
+        }
     }
 
     /**

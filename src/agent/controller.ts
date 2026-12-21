@@ -41,9 +41,16 @@ import type { InboxKind, InboxStatus } from '../messages/store';
 import { pushNotif } from '../notifications/store';
 import { Peer } from '../webrtc/peer';
 import { ScreenShare } from '../webrtc/screenShare';
+import {
+  CameraShare,
+  CAMERA_DEVICES,
+  normalizeCameraId,
+} from '../webrtc/cameraShare';
+import { AudioCapture } from '../webrtc/audioCapture';
+import { SystemAudio } from '../native/systemAudio';
 import { handleControlMessage } from '../webrtc/inputHandler';
 import { applyInputEvent, forgetInput } from '../webrtc/sessionInput';
-import type { SessionMsg } from '../proto/session';
+import { AudioModeKind, type SessionMsg } from '../proto/session';
 import { RemoteControl } from '../native/remoteControl';
 import {
   DeviceManagement,
@@ -51,6 +58,14 @@ import {
 } from '../native/deviceManagement';
 import { DeviceData } from '../native/deviceData';
 import { Cap, can } from './capabilities';
+
+/**
+ * In-session features this Android agent implements, advertised in every
+ * AgentHello (session.proto AgentHello.features). The viewer only enables a
+ * feature's controls when it is listed here — "audio" gates the sound controls,
+ * "camera" gates the host-camera toggle.
+ */
+const AGENT_FEATURES = ['audio', 'camera'];
 
 export type PendingConsent = {
   requestId: string;
@@ -176,6 +191,13 @@ function historyRow(m: ApiMessage): Inbox.HistoryRow {
 export class AgentController {
   private signal: SignalClient;
   private screen = new ScreenShare();
+  private camera = new CameraShare();
+  private audio = new AudioCapture();
+  // Per-participant media state. audioModeOf tracks the effective AudioMode for
+  // each viewer; cameraOpenBy is the set of participants currently viewing the
+  // host camera (the capture is shared and stops when the set empties).
+  private audioModeOf = new Map<number, number>();
+  private cameraOpenBy = new Set<number>();
   private screenHeld = false;
   // True only while the owner explicitly holds sharing on via startSharing()
   // (the Permissions tab's Start/Stop button) — as opposed to screenHeld
@@ -634,6 +656,10 @@ export class AgentController {
         deviceId: this.identity.deviceId,
         agentVersion: this.agentInfo.agentVersion,
         permissions: this.perms.get(pid) || 0,
+        // In-session features this agent implements. The viewer enables the
+        // camera/audio controls only when they're advertised here; without them
+        // it never sends CameraControl/AudioMode.
+        features: AGENT_FEATURES,
         secretKey: this.identity.keyPair.secretKey,
       },
       {
@@ -652,6 +678,8 @@ export class AgentController {
         onControlData: data => this.onControlData(pid, data),
         onInput: input => this.onSessionInput(pid, input),
         onControl: control => this.onSessionControl(pid, control),
+        onAudioMode: audio => void this.onAudioMode(pid, audio),
+        onCameraControl: camera => void this.onCameraControl(pid, camera),
         onConnected: () => this.onPeerConnected(pid),
         onFailed: () => {
           // Was a no-op log before: a failed ICE/DTLS connection never
@@ -817,6 +845,176 @@ export class AgentController {
     if (Object.prototype.hasOwnProperty.call(control, 'lock_local_input')) {
       this.setParticipantLocalInputLock(pid, Boolean(control.lock_local_input));
     }
+    if (control.wake_screen) {
+      void this.wakeDeviceForSession(pid);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Audio (AudioMode handshake, feature "audio" / Cap.AUDIO)
+  // -------------------------------------------------------------------------
+
+  /**
+   * onAudioMode applies the sound mode a viewer requested and replies with the
+   * mode now in effect (SILENT if the viewer lacks the audio permission). The
+   * media rides the offer's audio transceiver; here we only pick the outbound
+   * source (device mic, or system audio) and whether the viewer's mic plays on
+   * the device.
+   */
+  private async onAudioMode(pid: number, audio: SessionMsg): Promise<void> {
+    const peer = this.peers.get(pid);
+    if (!peer || !peer.hasAudio()) {
+      return; // no audio m-line in this offer
+    }
+    const requested = Number(audio?.mode) || AudioModeKind.SILENT;
+    let effective = requested;
+    if (
+      requested !== AudioModeKind.SILENT &&
+      !can(this.perms.get(pid) || 0, Cap.AUDIO)
+    ) {
+      effective = AudioModeKind.SILENT;
+      peer.sendNotice('audio_denied', 'Audio is not permitted for this session.');
+    }
+    await this.applyAudioMode(peer, effective);
+    this.audioModeOf.set(pid, effective);
+    this.reconcileMicCapture();
+    peer.sendAudioMode(effective);
+    log.info('ctrl', `audio mode for ${pid}: requested=${requested} effective=${effective}`);
+  }
+
+  private async applyAudioMode(peer: Peer, mode: number): Promise<void> {
+    // Inbound (viewer mic → device speaker) for the two talk-back modes.
+    peer.setInboundAudioEnabled(
+      mode === AudioModeKind.HOST_MIC || mode === AudioModeKind.ALL_MICS,
+    );
+    // Outbound (device → viewer): the device mic for ALL_MICS, the device's
+    // system audio for SPEAKERS/HOST_MIC (falling back to the mic until native
+    // system-audio capture is available), nothing for SILENT.
+    let track: any = null;
+    try {
+      if (mode === AudioModeKind.ALL_MICS) {
+        track = await this.audio.openMic();
+      } else if (
+        mode === AudioModeKind.SPEAKERS ||
+        mode === AudioModeKind.HOST_MIC
+      ) {
+        track = await this.acquireDeviceAudioTrack();
+      }
+    } catch (e: any) {
+      log.warn('ctrl', `audio capture failed: ${e?.message || e}`);
+      track = null;
+    }
+    await peer.setOutgoingAudio(track);
+  }
+
+  /**
+   * acquireDeviceAudioTrack returns the device's system-audio track when the
+   * platform supports capturing it (Android AudioPlaybackCapture on the live
+   * MediaProjection), else the microphone. The microphone fallback keeps
+   * SPEAKERS/HOST_MIC audible on devices/platforms without system-audio capture.
+   */
+  private async acquireDeviceAudioTrack(): Promise<any> {
+    if (await SystemAudio.isSupported()) {
+      const track = await SystemAudio.start(this.screen.active);
+      if (track) {
+        return track;
+      }
+    }
+    return this.audio.openMic();
+  }
+
+  /** Stops the shared mic capture once no viewer's effective mode still uses it. */
+  private reconcileMicCapture(): void {
+    for (const m of this.audioModeOf.values()) {
+      if (m && m !== AudioModeKind.SILENT) {
+        return;
+      }
+    }
+    this.audio.stopAll();
+  }
+
+  // -------------------------------------------------------------------------
+  // Host camera (CameraControl/CameraList, feature "camera" / Cap.CAMERA_VIEW)
+  // -------------------------------------------------------------------------
+
+  /**
+   * onCameraControl opens, switches or closes the host camera for a viewer. One
+   * capture is shared across every viewer that has it open; opening or switching
+   * re-binds the (possibly new) track to all of them, then every viewer is told
+   * the active camera via CameraList.
+   */
+  private async onCameraControl(pid: number, camera: SessionMsg): Promise<void> {
+    const peer = this.peers.get(pid);
+    if (!peer) {
+      return;
+    }
+    log.info(
+      'ctrl',
+      `camera_control from ${pid}: open=${!!camera?.open} device=${camera?.device_id || '(default)'} hasCamera=${peer.hasCamera()}`,
+    );
+    if (!peer.hasCamera()) {
+      return; // no camera m-line in this offer
+    }
+    // No CameraView capability gate here — the desktop agent
+    // (session_host.cpp onCameraControl) gates the camera only on the "camera"
+    // feature being supported, and lets the portal decide who sees the button.
+    // An agent-side CameraView check wrongly refused operators whose role mask
+    // omits that bit (e.g. Local Admin, perms 0x37FFFF).
+    if (!camera?.open) {
+      await this.closeCameraFor(pid);
+      return;
+    }
+    const id = normalizeCameraId(camera?.device_id);
+    try {
+      const track = await this.camera.open(id);
+      this.cameraOpenBy.add(pid);
+      // Re-bind the shared (possibly newly switched) track to every viewer.
+      for (const p of this.cameraOpenBy) {
+        await this.peers.get(p)?.bindCamera(track);
+      }
+      this.broadcastCameraList();
+      log.info('ctrl', `camera ${id} open for ${pid} (viewers: ${this.cameraOpenBy.size})`);
+    } catch (e: any) {
+      log.warn('ctrl', `camera open failed: ${e?.message || e}`);
+      peer.sendCameraList(CAMERA_DEVICES, this.camera.activeId || '', `Could not open the ${id} camera.`);
+      this.reconcileCamera();
+    }
+  }
+
+  private async closeCameraFor(pid: number): Promise<void> {
+    if (this.cameraOpenBy.delete(pid)) {
+      await this.peers.get(pid)?.unbindCamera();
+    }
+    this.reconcileCamera();
+    this.broadcastCameraList();
+  }
+
+  private reconcileCamera(): void {
+    if (this.cameraOpenBy.size === 0) {
+      this.camera.stop();
+    }
+  }
+
+  private broadcastCameraList(error = ''): void {
+    const active = this.camera.active ? this.camera.activeId || '' : '';
+    for (const peer of this.peers.values()) {
+      if (peer.hasCamera()) {
+        peer.sendCameraList(CAMERA_DEVICES, active, error);
+      }
+    }
+  }
+
+  private async wakeDeviceForSession(pid: number): Promise<void> {
+    try {
+      const woke = await RemoteControl.wakeScreen();
+      if (!woke) {
+        this.peers
+          .get(pid)
+          ?.sendNotice('wake_screen_failed', 'Could not wake this device. A secure lock must be unlocked on the device.');
+      }
+    } catch (e: any) {
+      log.warn('ctrl', `wake screen failed: ${e?.message || e}`);
+    }
   }
 
   private async lockDeviceForSession(pid: number): Promise<void> {
@@ -901,6 +1099,15 @@ export class AgentController {
     this.publishParticipants();
     const peer = this.peers.get(pid);
     const sessionId = this.sessionOf.get(pid);
+    // Advertise the host cameras so the viewer can offer the PiP toggle. active_id
+    // reflects any camera already streaming to other viewers. Not gated on the
+    // CameraView bit (see onCameraControl) — the portal shows the toggle per role.
+    if (peer?.hasCamera()) {
+      peer.sendCameraList(
+        CAMERA_DEVICES,
+        this.camera.active ? this.camera.activeId || '' : '',
+      );
+    }
     if (
       sessionId &&
       this.sessions.get(sessionId)?.controlMode === ControlMode.INPUT_LOCK &&
@@ -1272,6 +1479,14 @@ export class AgentController {
     }
     this.connected.delete(pid);
     forgetInput(pid);
+    // Drop this participant's audio/camera usage and stop the shared captures
+    // once no one is left using them.
+    this.audioModeOf.delete(pid);
+    this.reconcileMicCapture();
+    if (this.cameraOpenBy.delete(pid)) {
+      this.reconcileCamera();
+      this.broadcastCameraList();
+    }
     this.patch({
       screenActive: this.screen.active,
       screenPaused: this.screen.paused,
@@ -1287,6 +1502,10 @@ export class AgentController {
     }
     this.peers.clear();
     this.capturePids.clear(); // the loop below releases every reference
+    this.audioModeOf.clear();
+    this.cameraOpenBy.clear();
+    this.camera.stop();
+    this.audio.stopAll();
     this.connected.clear();
     this.perms.clear();
     this.names.clear();

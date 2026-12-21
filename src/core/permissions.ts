@@ -45,6 +45,11 @@ export async function requestStartupPermissions(): Promise<void> {
     if (Number(Platform.Version) >= 33) {
       toRequest.push(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
     }
+    // CAMERA and RECORD_AUDIO back the operator session's host camera and
+    // two-way audio. On a Device Owner install grantRuntimePermissions() above
+    // already granted them silently; this prompt is for ordinary installs.
+    toRequest.push(PermissionsAndroid.PERMISSIONS.CAMERA);
+    toRequest.push(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
     if (toRequest.length > 0) {
       const res = await PermissionsAndroid.requestMultiple(toRequest as any);
       log.info('perm', `runtime permissions: ${JSON.stringify(res)}`);

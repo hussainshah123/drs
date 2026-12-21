@@ -24,6 +24,7 @@ type RemoteControlNative = {
   globalAction(action: string): Promise<boolean>;
   inputText(text: string): Promise<boolean>;
   setLocalInputBlocked(blocked: boolean): Promise<boolean>;
+  wakeScreen(): Promise<boolean>;
   armCaptureConsentAutoAccept(): Promise<boolean>;
 };
 
@@ -105,6 +106,10 @@ export const RemoteControl = {
   },
   setLocalInputBlocked(blocked: boolean) {
     return Native ? Native.setLocalInputBlocked(blocked) : Promise.resolve(false);
+  },
+  /** Wake the screen and dismiss a non-secure keyguard after a remote lock. */
+  wakeScreen() {
+    return Native ? Native.wakeScreen() : Promise.resolve(false);
   },
   /**
    * Arms a short window (see DrsAccessibilityService.armCaptureConsentAutoAccept)

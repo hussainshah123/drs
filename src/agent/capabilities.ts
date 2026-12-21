@@ -7,7 +7,9 @@ export const Cap = {
   CONTROL_INPUT: 1 << 1, // control_input
   CLIPBOARD: 1 << 2,
   FILE_TRANSFER: 1 << 3,
+  AUDIO: 1 << 10, // audio (two-way sound / system audio)
   RECORD_SESSION: 1 << 12,
+  CAMERA_VIEW: 1 << 19, // camera_view (host camera)
 } as const;
 
 export function can(permissions: number, bit: number): boolean {

@@ -8,6 +8,7 @@
  * Mirrors the answerer logic in tools/fakeagent/agent/agent.go, extended to send
  * a real screen track and to receive remote input on the control channel.
  */
+import { NativeModules } from 'react-native';
 import {
   RTCPeerConnection,
   RTCSessionDescription,
@@ -37,6 +38,12 @@ export type HelloConfig = {
   deviceId: string;
   agentVersion: string;
   permissions: number;
+  /**
+   * In-session features this agent implements (AgentHello.features), e.g.
+   * "audio", "camera". The viewer only enables a feature's controls when it is
+   * advertised here.
+   */
+  features: string[];
   /** base64 tweetnacl secret key (the enrolled Ed25519 identity). */
   secretKey: string;
 };
@@ -55,6 +62,10 @@ export type PeerCallbacks = {
   onInput: (input: SessionMsg) => void;
   /** Decoded in-session Control (drs.session.v1), viewer → agent. */
   onControl: (control: SessionMsg) => void;
+  /** Decoded AudioMode (drs.session.v1), viewer → agent. */
+  onAudioMode: (audio: SessionMsg) => void;
+  /** Decoded CameraControl (drs.session.v1), viewer → agent. */
+  onCameraControl: (camera: SessionMsg) => void;
   onConnected: () => void;
   onFailed: () => void;
 };
@@ -73,6 +84,18 @@ export class Peer {
   private screenSender: any = null;
   private screenTrack: MediaStreamTrack | null = null;
   private screenPaused = false;
+  // Transceivers classified from the viewer's offer (see classifyTransceivers):
+  // the viewer always offers these up front, so the agent never renegotiates.
+  //   screenTx  — first recvonly video m-line (agent sends the screen)
+  //   cameraTx  — second recvonly video m-line (agent sends the host camera)
+  //   audioTx   — the sendrecv audio m-line (Opus, both directions)
+  private screenTx: any = null;
+  private cameraTx: any = null;
+  private audioTx: any = null;
+  private cameraSender: any = null;
+  private cameraTrack: MediaStreamTrack | null = null;
+  private audioSender: any = null;
+  private audioTrack: MediaStreamTrack | null = null;
   private adaptiveTimer: ReturnType<typeof setInterval> | null = null;
   // Starts at 1 (one step of safety margin), not 0: a brief window at full
   // configured resolution before the first correction is exactly what reads
@@ -214,6 +237,7 @@ export class Peer {
         signature,
         agent_version: this.hello.agentVersion,
         permissions: this.hello.permissions,
+        features: this.hello.features,
       },
     };
     this.sendSession(msg);
@@ -268,6 +292,10 @@ export class Peer {
       this.cb.onInput(msg.input);
     } else if (key === 'control') {
       this.cb.onControl(msg.control);
+    } else if (key === 'audio_mode') {
+      this.cb.onAudioMode(msg.audio_mode);
+    } else if (key === 'camera_control') {
+      this.cb.onCameraControl(msg.camera_control);
     }
   }
 
@@ -379,10 +407,14 @@ export class Peer {
     // reliably in react-native-webrtc). Set it sendrecv so the sender transmits.
     const pc: any = this.pc;
     const txs = pc.getTransceivers ? pc.getTransceivers() : [];
-    const vtx = txs.find((t: any) => {
-      const k = t?.receiver?.track?.kind || t?._kind || t?.kind;
-      return k === 'video';
-    });
+    // Prefer the transceiver classified as the screen m-line; fall back to the
+    // first video transceiver for older viewers that offer only one.
+    const vtx =
+      this.screenTx ||
+      txs.find((t: any) => {
+        const k = t?.receiver?.track?.kind || t?._kind || t?.kind;
+        return k === 'video';
+      });
     if (vtx?.sender?.replaceTrack) {
       await vtx.sender.replaceTrack(videoTrack);
       this.screenSender = vtx.sender;
@@ -666,6 +698,185 @@ export class Peer {
     }
   }
 
+  /**
+   * classifyTransceivers maps the viewer's offered m-lines to screen / camera /
+   * audio. getTransceivers() is in m-line order (unified plan), so we read the
+   * direction of each m-line from the offer SDP and the kind from the
+   * transceiver. The viewer offers its video m-lines recvonly (it receives), so
+   * those are the ones the agent SENDS on: the first is the screen, the second
+   * the host camera. A sendonly video m-line is the operator's reverse-share
+   * (the agent receives it) and is left untouched here.
+   */
+  private async classifyTransceivers(offerSdp: string): Promise<void> {
+    const pc: any = this.pc;
+    const txs: any[] = pc.getTransceivers ? pc.getTransceivers() : [];
+    if (!txs.length) {
+      return;
+    }
+    const mlines = parseMLines(offerSdp);
+    const sendableVideo: any[] = [];
+    for (let i = 0; i < txs.length; i++) {
+      const t = txs[i];
+      const m = mlines[i];
+      const kind = t?.receiver?.track?.kind || m?.kind;
+      const dir = m?.dir || 'sendrecv';
+      if (kind === 'video') {
+        // viewer recvonly/sendrecv → the agent may send on this m-line.
+        if (dir === 'recvonly' || dir === 'sendrecv') {
+          sendableVideo.push(t);
+        }
+      } else if (kind === 'audio' && !this.audioTx) {
+        this.audioTx = t;
+      }
+    }
+    this.screenTx = sendableVideo[0] || null;
+    this.cameraTx = sendableVideo[1] || null;
+    // Advertise send capability on the camera and audio m-lines in the answer
+    // NOW, before createAnswer — even though no track is attached yet. Without
+    // this the answer marks them recv-only and a later replaceTrack (on
+    // CameraControl / AudioMode) would not transmit without a renegotiation the
+    // agent can't initiate. The screen m-line's direction is set in addScreen
+    // (there a real track is attached, which is send-capable on its own).
+    //
+    // The RTCRtpTransceiver.direction setter fires its native call without
+    // awaiting it, so setting it and calling createAnswer would race — the
+    // answer would still be generated with the old recvonly direction. Call the
+    // native method directly and await it instead.
+    for (const tx of [this.cameraTx, this.audioTx]) {
+      if (tx) {
+        await this.setTransceiverDirection(tx, 'sendrecv');
+      }
+    }
+    log.info(
+      'peer',
+      `offer m-lines for participant ${this.participantId}: sendable video=${sendableVideo.length} (screen${
+        this.cameraTx ? '+camera' : ''
+      }), audio=${this.audioTx ? 'yes' : 'no'}`,
+    );
+  }
+
+  /**
+   * setTransceiverDirection changes a transceiver's direction and AWAITS the
+   * native round-trip, unlike the RTCRtpTransceiver.direction setter (which
+   * fires the native call and returns immediately). Callers that then build the
+   * SDP answer need the change to have landed first.
+   */
+  private async setTransceiverDirection(tx: any, dir: string): Promise<void> {
+    const pcId = (this.pc as any)?._pcId;
+    const senderId = tx?.sender?.id;
+    const Native: any = (NativeModules as any).WebRTCModule;
+    if (pcId == null || senderId == null || !Native?.transceiverSetDirection) {
+      // Fall back to the (unawaited) setter so behaviour at least matches before.
+      try {
+        tx.direction = dir;
+      } catch {}
+      return;
+    }
+    try {
+      await Native.transceiverSetDirection(pcId, senderId, dir);
+      tx._direction = dir;
+    } catch (e: any) {
+      log.warn('peer', `setTransceiverDirection(${dir}) failed: ${e?.message || e}`);
+    }
+  }
+
+  /** hasCamera reports whether the offer included a camera (2nd send video) m-line. */
+  hasCamera(): boolean {
+    return !!this.cameraTx?.sender?.replaceTrack;
+  }
+
+  /** hasAudio reports whether the offer included an audio m-line. */
+  hasAudio(): boolean {
+    return !!this.audioTx;
+  }
+
+  /**
+   * bindCamera attaches a live camera track to the camera m-line's sender via
+   * replaceTrack (no renegotiation). Used when the viewer sends CameraControl
+   * {open:true}; unbindCamera() detaches it on {open:false}.
+   */
+  async bindCamera(track: MediaStreamTrack): Promise<boolean> {
+    const tx: any = this.cameraTx;
+    if (!tx?.sender?.replaceTrack) {
+      log.warn('peer', 'no camera transceiver in this offer; cannot send camera');
+      return false;
+    }
+    try {
+      await tx.sender.replaceTrack(track);
+      this.cameraSender = tx.sender;
+      this.cameraTrack = track;
+      try {
+        tx.direction = 'sendrecv';
+      } catch {}
+      log.info('peer', `camera bound for participant ${this.participantId}`);
+      return true;
+    } catch (e: any) {
+      log.warn('peer', `bindCamera failed: ${e?.message || e}`);
+      return false;
+    }
+  }
+
+  async unbindCamera(): Promise<void> {
+    if (this.cameraSender?.replaceTrack) {
+      try {
+        await this.cameraSender.replaceTrack(null);
+      } catch {}
+    }
+    this.cameraTrack = null;
+  }
+
+  /**
+   * setOutgoingAudio attaches (or clears, with null) the track the agent sends
+   * to this viewer on the audio m-line — the device microphone, or later its
+   * system-audio capture. replaceTrack only; the m-line is already negotiated.
+   */
+  async setOutgoingAudio(track: MediaStreamTrack | null): Promise<boolean> {
+    const tx: any = this.audioTx;
+    if (!tx?.sender?.replaceTrack) {
+      return false;
+    }
+    try {
+      await tx.sender.replaceTrack(track);
+      this.audioSender = tx.sender;
+      this.audioTrack = track;
+      return true;
+    } catch (e: any) {
+      log.warn('peer', `setOutgoingAudio failed: ${e?.message || e}`);
+      return false;
+    }
+  }
+
+  /**
+   * setInboundAudioEnabled toggles playback of the viewer's microphone on the
+   * device (HOST_MIC / ALL_MICS vs SILENT / SPEAKERS). Toggling the received
+   * track's enabled flag needs no renegotiation.
+   */
+  setInboundAudioEnabled(enabled: boolean): void {
+    const track: any = this.audioTx?.receiver?.track;
+    if (track) {
+      try {
+        track.enabled = enabled;
+      } catch {}
+    }
+  }
+
+  /** sendAudioMode tells the viewer the audio mode now in effect for it. */
+  sendAudioMode(mode: number): void {
+    this.sendSession({ seq: ++this.seq, audio_mode: { mode } });
+  }
+
+  /** sendCameraList tells the viewer which host cameras exist and which is live. */
+  sendCameraList(
+    cameras: { id: string; name: string }[],
+    activeId = '',
+    error = '',
+  ): void {
+    this.sendSession({
+      seq: ++this.seq,
+      camera_list: { cameras, active_id: activeId, error },
+    });
+  }
+
   // Per-device hardware-H.264 decision, cached for the life of the process so
   // repeat connections (and other Peer instances) don't re-run the native
   // capability check for a size already answered. Keyed by "WxH" since a
@@ -764,6 +975,12 @@ export class Peer {
       new RTCSessionDescription({ type: 'offer', sdp: offerSdp }),
     );
     this.remoteSet = true;
+    // Classify the offered m-lines (screen / camera / audio) now, so addScreen
+    // binds to the right video transceiver and camera/audio can attach lazily
+    // on CameraControl / AudioMode without any renegotiation. Awaited: it sets
+    // the camera/audio m-lines send-capable in the answer, and that native call
+    // must land before createAnswer below.
+    await this.classifyTransceivers(offerSdp);
     if (stream) {
       await this.addScreen(stream, screenPaused, fps, resolutionScale);
     }
@@ -921,4 +1138,36 @@ export class Peer {
 function extractFingerprint(sdp: string): string {
   const m = (sdp || '').match(/^a=fingerprint:(.+)$/im);
   return m ? m[1].trim() : '';
+}
+
+type MLine = {
+  kind: 'audio' | 'video' | 'application' | string;
+  dir: 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive';
+};
+
+/**
+ * parseMLines returns one entry per m= section of an SDP, in order, with its
+ * media kind and its direction (as the remote offered it). Used to tell the
+ * screen, camera and audio m-lines apart when binding senders (classifyTransceivers).
+ */
+function parseMLines(sdp: string): MLine[] {
+  const out: MLine[] = [];
+  let cur: MLine | null = null;
+  for (const line of (sdp || '').split(/\r?\n/)) {
+    if (line.startsWith('m=')) {
+      if (cur) {
+        out.push(cur);
+      }
+      cur = { kind: line.slice(2).split(' ')[0], dir: 'sendrecv' };
+    } else if (cur) {
+      const d = line.match(/^a=(sendrecv|sendonly|recvonly|inactive)\b/);
+      if (d) {
+        cur.dir = d[1] as MLine['dir'];
+      }
+    }
+  }
+  if (cur) {
+    out.push(cur);
+  }
+  return out;
 }
